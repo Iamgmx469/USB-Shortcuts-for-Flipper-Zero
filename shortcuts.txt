@@ -1,0 +1,29 @@
+# Optional: sample shortcuts file.
+# The app creates its own on first run at:
+#   SD Card/apps_data/usb_shortcuts/shortcuts.txt
+# You can replace that file with this one, or edit it directly.
+#
+# Format:  Name|STEP STEP ...      (STEP = MODS+KEY, e.g. CTRL+SHIFT+ESC)
+# MODS : CTRL SHIFT ALT GUI   (GUI = Windows key / Cmd)
+# KEYS : A-Z 0-9 F1-F12 ENTER ESC TAB SPACE BKSP DEL INS HOME END PGUP PGDN
+#        UP DOWN LEFT RIGHT PRTSC CAPS MENU - = [ ] \ ; ' ` , . /
+# MEDIA: VOLUP VOLDN MUTE PLAY NEXT PREV BRIUP BRIDN ACHOME ACBACK GLOBE
+@back=ESC
+@mouse_speed=5
+
+Task Manager|CTRL+SHIFT+ESC
+Alt+Tab|ALT+TAB
+Cmd+Tab (Mac/iPad)|GUI+TAB
+Show Desktop|GUI+D
+Lock PC|GUI+L
+Copy|CTRL+C
+Paste|CTRL+V
+Undo|CTRL+Z
+Open Run box|GUI+R
+Open Notepad|GUI+R ENTER
+Play / Pause|PLAY
+Volume Up|VOLUP
+Volume Down|VOLDN
+Mute|MUTE
+Android Back|ACBACK
+Android Home|ACHOME
