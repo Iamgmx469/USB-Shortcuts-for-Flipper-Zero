@@ -1,0 +1,11 @@
+App(
+    appid="usb_shortcuts",
+    name="USB Shortcuts",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="usb_shortcuts_app",
+    stack_size=4 * 1024,
+    sources=["usb_shortcuts.c"],
+    fap_category="USB",
+    fap_version="1.0",
+    fap_description="USB keyboard shortcut launcher with arrow-key and mouse modes",
+)
