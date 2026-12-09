@@ -7,6 +7,7 @@ A USB HID keyboard and mouse shortcut launcher for Flipper Zero, converted from 
 - Launch editable multi-key shortcuts and sequences.
 - On-screen shortcut editor with modifier keys.
 - Arrow-key mode and mouse mode.
+- Live on-screen keyboard for typing directly to the connected USB host.
 - Media and consumer-control keys.
 - USB host connection indicator.
 - Plain-text shortcut configuration on the SD card.
@@ -22,6 +23,15 @@ A USB HID keyboard and mouse shortcut launcher for Flipper Zero, converted from 
 - Back (tap): send the configured Back shortcut (default ESC).
 - Back (hold): exit.
 - Select **USB connection** to display the connection status.
+- Select **Keyboard** to open live typing mode.
+
+### Live keyboard
+- Use the D-pad to move around the on-screen keys.
+- OK: type the selected key; hold OK to type it with Shift.
+- Select Ctrl, Shift, Alt or Gui, then select a key to send a modified keypress.
+- Hold OK on a modifier to tap that modifier on its own.
+- Back (tap): Backspace; Back (hold): return to the shortcut list.
+- The top line shows recent text sent. Keyboard characters use a US host layout, so some symbols differ on UK layouts.
 
 ### Arrow mode
 - D-pad: send arrow keys.
