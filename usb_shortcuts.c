@@ -889,12 +889,11 @@ static char key_char(char c, bool shift) {
     if(c >= 'A' && c <= 'Z') return shift ? c : (char)(c + 32);
     if(!shift) return c;
     if(c == 0x60) return '~';
-    const char* plain = "1234567890-=[];'\\,./";
+    const char* plain = "1234567890-=[];'\,./";
     const char* shifted = "!@#$%^&*()_+{}:\"|<>?";
     const char* p = strchr(plain, c);
     return p ? shifted[p - plain] : c;
 }
-
 static void typed_erase(App* app) {
     size_t len = strlen(app->typed);
     if(len) app->typed[len - 1] = 0;
