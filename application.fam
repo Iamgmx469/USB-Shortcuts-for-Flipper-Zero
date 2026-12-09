@@ -7,6 +7,6 @@ App(
     sources=["usb_shortcuts.c"],
     fap_category="USB",
     fap_icon="bt_shortcuts.png",
-    fap_version="1.0",
-    fap_description="USB keyboard shortcut launcher with arrow-key and mouse modes",
+    fap_version="1.1",
+    fap_description="USB keyboard shortcut launcher with live typing, arrow-key and mouse modes",
 )
