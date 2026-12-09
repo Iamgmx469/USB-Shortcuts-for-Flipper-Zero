@@ -51,6 +51,7 @@
 
 #define KEY_ENTER 0x28
 #define KEY_ESC   0x29
+#define KEY_BKSP  0x2A
 #define KEY_RIGHT 0x4F
 #define KEY_LEFT  0x50
 #define KEY_DOWN  0x51
@@ -354,6 +355,7 @@ typedef enum {
     ModeList,
     ModeArrows,
     ModeMouse,
+    ModeType,
     ModeKeys,
     ModeFinish,
     ModeName,
@@ -404,6 +406,9 @@ typedef struct {
     uint8_t row;
     uint8_t col;
     uint8_t menu_sel;
+
+    /* Live keyboard: recent characters typed, shown at the top. */
+    char typed[32];
 
     char flash[40];
     uint32_t flash_until;
@@ -876,6 +881,70 @@ static void grid_goto_row(App* app, uint8_t new_row) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Live keyboard                                                             */
+/* ------------------------------------------------------------------------- */
+
+/* The character a US-layout host gets for a one-character key label. */
+static char key_char(char c, bool shift) {
+    if(c >= 'A' && c <= 'Z') return shift ? c : (char)(c + 32);
+    if(!shift) return c;
+    if(c == 0x60) return '~';
+    const char* plain = "1234567890-=[];'\\,./";
+    const char* shifted = "!@#$%^&*()_+{}:\"|<>?";
+    const char* p = strchr(plain, c);
+    return p ? shifted[p - plain] : c;
+}
+
+static void typed_erase(App* app) {
+    size_t len = strlen(app->typed);
+    if(len) app->typed[len - 1] = 0;
+}
+
+static void typed_add(App* app, char ch) {
+    size_t len = strlen(app->typed);
+    if(len >= sizeof(app->typed) - 1) {
+        memmove(app->typed, app->typed + 1, len);
+        len--;
+    }
+    app->typed[len] = ch;
+    app->typed[len + 1] = 0;
+}
+
+static void keyboard_open(App* app) {
+    app->typed[0] = 0;
+    app->pending_mods = 0;
+    app->page = 0;
+    app->row = 3;
+    app->col = 0;
+    enter_mode(app, ModeType);
+}
+
+static void keyboard_send(App* app, const Cell* cell, uint8_t extra_mods) {
+    if(!app->connected) {
+        flash_msg(app, "USB not connected", 1500);
+        return;
+    }
+    Step step;
+    step.key = cell->code;
+    step.mods = (cell->code & CONSUMER_FLAG) ? 0 :
+        (uint8_t)(app->pending_mods | extra_mods);
+    send_step(app, &step);
+    app->pending_mods = 0;
+
+    /* Ctrl / Alt / Gui combos are commands, not printable text. */
+    if(step.mods & (MOD_CTRL | MOD_ALT | MOD_GUI)) return;
+    if(step.key == KEY_BKSP) {
+        typed_erase(app);
+    } else if(step.key == KEY_ENTER) {
+        app->typed[0] = 0;
+    } else if(step.key == 0x2C) {
+        typed_add(app, ' ');
+    } else if(!(step.key & CONSUMER_FLAG) && cell->label[1] == 0) {
+        typed_add(app, key_char(cell->label[0], step.mods & MOD_SHIFT));
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Editor logic                                                              */
 /* ------------------------------------------------------------------------- */
 
@@ -1066,7 +1135,7 @@ static uint16_t arrow_code(InputKey key) {
 }
 
 static void list_input(App* app, const InputEvent* e) {
-    uint8_t total = (uint8_t)(app->count + 2); /* shortcuts + "New" + USB status */
+    uint8_t total = (uint8_t)(app->count + 3); /* shortcuts + New + USB status + Keyboard */
 
     if(e->key == InputKeyUp && is_nav_event(e)) {
         app->sel = app->sel ? (uint8_t)(app->sel - 1) : (uint8_t)(total - 1);
@@ -1077,8 +1146,10 @@ static void list_input(App* app, const InputEvent* e) {
             run_shortcut(app, &app->list[app->sel]);
         } else if(app->sel == app->count) {
             editor_open(app, -1);
-        } else {
+        } else if(app->sel == app->count + 1) {
             show_usb_status(app);
+        } else {
+            keyboard_open(app);
         }
     } else if(e->key == InputKeyOk && e->type == InputTypeLong) {
         if(app->sel < app->count) editor_open(app, app->sel);
@@ -1200,6 +1271,40 @@ static void keys_input(App* app, const InputEvent* e) {
     }
 }
 
+static void type_input(App* app, const InputEvent* e) {
+    const Cell* cell = &cur_row(app)->cells[app->col];
+
+    if(e->key == InputKeyBack) {
+        if(e->type == InputTypeShort) {
+            Step backspace = {.mods = app->pending_mods, .key = KEY_BKSP};
+            send_step(app, &backspace);
+            if(!app->pending_mods) typed_erase(app);
+            app->pending_mods = 0;
+        } else if(e->type == InputTypeLong) {
+            app->pending_mods = 0;
+            enter_mode(app, ModeList);
+        }
+    } else if(e->key == InputKeyOk) {
+        if(cell->kind == CellPage) {
+            if(e->type == InputTypeShort) editor_press_cell(app);
+        } else if(cell->kind == CellMod) {
+            if(e->type == InputTypeShort) {
+                editor_press_cell(app);
+            } else if(e->type == InputTypeLong) {
+                Step tap = {.mods = (uint8_t)(app->pending_mods | cell->code), .key = 0};
+                send_step(app, &tap);
+                app->pending_mods = 0;
+            }
+        } else if(e->type == InputTypeShort) {
+            keyboard_send(app, cell, 0);
+        } else if(e->type == InputTypeLong) {
+            keyboard_send(app, cell, MOD_SHIFT);
+        }
+    } else {
+        keys_input(app, e);
+    }
+}
+
 static void finish_input(App* app, const InputEvent* e) {
     FinishItem items[4];
     uint8_t n = finish_items(app, items);
@@ -1250,6 +1355,9 @@ static void handle_event(App* app, const InputEvent* e) {
         break;
     case ModeMouse:
         mouse_input(app, e);
+        break;
+    case ModeType:
+        type_input(app, e);
         break;
     case ModeKeys:
         keys_input(app, e);
@@ -1343,7 +1451,7 @@ static void draw_list(App* app, Canvas* canvas) {
     }
     canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    uint8_t total = (uint8_t)(app->count + 2);
+    uint8_t total = (uint8_t)(app->count + 3);
     uint8_t first = 0;
     if(total > LIST_VISIBLE_ROWS) {
         int f = (int)app->sel - 2;
@@ -1368,8 +1476,10 @@ static void draw_list(App* app, Canvas* canvas) {
             if(name_w + combo_w + 8 <= 120) draw_text_right(canvas, 122, y + 8, combo);
         } else if(idx == app->count) {
             canvas_draw_str(canvas, 2, y + 8, "+ New shortcut");
-        } else {
+        } else if(idx == app->count + 1) {
             canvas_draw_str(canvas, 2, y + 8, "USB connection");
+        } else {
+            canvas_draw_str(canvas, 2, y + 8, "Keyboard");
         }
         end_selected_row(canvas);
     }
@@ -1455,8 +1565,14 @@ static void draw_grid(App* app, Canvas* canvas) {
             } else if(active) {
                 canvas_draw_frame(canvas, x, y, w, GRID_ROW_H);
             }
-            int tw = canvas_string_width(canvas, cell->label);
-            canvas_draw_str(canvas, x + (w - tw) / 2, y + 7, cell->label);
+            const char* label = cell->label;
+            char one[2] = {0, 0};
+            if(app->mode == ModeType && cell->kind == CellKey && label[1] == 0) {
+                one[0] = key_char(label[0], app->pending_mods & MOD_SHIFT);
+                label = one;
+            }
+            int tw = canvas_string_width(canvas, label);
+            canvas_draw_str(canvas, x + (w - tw) / 2, y + 7, label);
             canvas_set_color(canvas, ColorBlack);
             x += w;
         }
@@ -1477,6 +1593,27 @@ static void draw_keys(App* app, Canvas* canvas) {
             canvas_draw_str(canvas, 1, 8, tail_that_fits(canvas, text, 126));
         }
     }
+    draw_grid(app, canvas);
+}
+
+static void draw_type(App* app, Canvas* canvas) {
+    char text[64];
+    char mods[24];
+    canvas_set_font(canvas, FontSecondary);
+    if(app->connected) {
+        canvas_draw_disc(canvas, 3, 4, 3);
+    } else {
+        canvas_draw_circle(canvas, 3, 4, 3);
+    }
+    mods_to_text(app->pending_mods, true, mods, sizeof(mods));
+    if(app->pending_mods) {
+        snprintf(text, sizeof(text), "%s", mods);
+    } else if(app->typed[0]) {
+        snprintf(text, sizeof(text), "%s_", app->typed);
+    } else {
+        snprintf(text, sizeof(text), "Hold Back = list");
+    }
+    canvas_draw_str(canvas, 10, 8, tail_that_fits(canvas, text, 117));
     draw_grid(app, canvas);
 }
 
@@ -1542,6 +1679,9 @@ static void draw_cb(Canvas* canvas, void* ctx) {
         break;
     case ModeMouse:
         draw_mouse(app, canvas);
+        break;
+    case ModeType:
+        draw_type(app, canvas);
         break;
     case ModeKeys:
     case ModeName:
