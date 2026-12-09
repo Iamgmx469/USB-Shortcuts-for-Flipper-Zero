@@ -888,12 +888,12 @@ static void grid_goto_row(App* app, uint8_t new_row) {
 static char key_char(char c, bool shift) {
     if(c >= 'A' && c <= 'Z') return shift ? c : (char)(c + 32);
     if(!shift) return c;
-    if(c == 0x60) return '~';
-    const char* plain = "1234567890-=[];'\,./";
-    const char* shifted = "!@#$%^&*()_+{}:\"|<>?";
+    const char* plain = "1234567890-=[];'\\,./`";
+    const char* shifted = "!@#$%^&*()_+{}:\"|<>?~";
     const char* p = strchr(plain, c);
     return p ? shifted[p - plain] : c;
 }
+
 static void typed_erase(App* app) {
     size_t len = strlen(app->typed);
     if(len) app->typed[len - 1] = 0;
@@ -902,7 +902,7 @@ static void typed_erase(App* app) {
 static void typed_add(App* app, char ch) {
     size_t len = strlen(app->typed);
     if(len >= sizeof(app->typed) - 1) {
-        memmove(app->typed, app->typed + 1, len);
+        memmove(app->typed, app->typed + 1, len); /* drop the oldest, keep the terminator */
         len--;
     }
     app->typed[len] = ch;
@@ -923,23 +923,22 @@ static void keyboard_send(App* app, const Cell* cell, uint8_t extra_mods) {
         flash_msg(app, "USB not connected", 1500);
         return;
     }
-    Step step;
-    step.key = cell->code;
-    step.mods = (cell->code & CONSUMER_FLAG) ? 0 :
-        (uint8_t)(app->pending_mods | extra_mods);
-    send_step(app, &step);
+    Step s;
+    s.key = cell->code;
+    s.mods = (cell->code & CONSUMER_FLAG) ? 0 : (uint8_t)(app->pending_mods | extra_mods);
+    send_step(app, &s);
     app->pending_mods = 0;
 
-    /* Ctrl / Alt / Gui combos are commands, not printable text. */
-    if(step.mods & (MOD_CTRL | MOD_ALT | MOD_GUI)) return;
-    if(step.key == KEY_BKSP) {
+    /* Ctrl / Alt / Gui combos are commands, not text. */
+    if(s.mods & (MOD_CTRL | MOD_ALT | MOD_GUI)) return;
+    if(s.key == KEY_BKSP) {
         typed_erase(app);
-    } else if(step.key == KEY_ENTER) {
+    } else if(s.key == KEY_ENTER) {
         app->typed[0] = 0;
-    } else if(step.key == 0x2C) {
+    } else if(s.key == 0x2C) { /* space */
         typed_add(app, ' ');
-    } else if(!(step.key & CONSUMER_FLAG) && cell->label[1] == 0) {
-        typed_add(app, key_char(cell->label[0], step.mods & MOD_SHIFT));
+    } else if(!(s.key & CONSUMER_FLAG) && cell->label[1] == 0) {
+        typed_add(app, key_char(cell->label[0], s.mods & MOD_SHIFT));
     }
 }
 
