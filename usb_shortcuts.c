@@ -9,8 +9,13 @@
  *  ARROW mode   D-pad = arrow keys, OK = Enter, Back (tap) = back key, hold Back = list.
  *  MOUSE mode   D-pad moves the pointer, OK = left click (hold to drag),
  *               Back (tap) = right click, hold Back = list.
+ *  KEYBOARD     Live typing: OK sends the key, hold OK sends it with Shift (or taps a
+ *               modifier on its own), Back (tap) = backspace, hold Back = list.
  *  EDITOR       On-screen QWERTY. OK adds a key (with any toggled modifiers),
  *               Back = undo, hold Back = save / rename / delete menu.
+ *
+ * A shortcut step is a key combo, "typed text" or a WAIT:ms pause, so one shortcut can
+ * open a program the way a BadUSB script does, over USB.
  *
  * Shortcuts live in /ext/apps_data/usb_shortcuts/shortcuts.txt (plain text, editable).
  */
@@ -32,9 +37,12 @@
 #define KEYS_PATH APP_DIR "/.usb_keys"
 
 #define MAX_SHORTCUTS 40
-#define MAX_STEPS     8
+#define MAX_STEPS     12
+#define TEXT_POOL     128 /* typed text per shortcut, all its text steps together */
+#define LINE_LEN      640 /* longest line written back to shortcuts.txt */
 #define NAME_LEN      21
-#define MAX_FILE_SIZE (12 * 1024)
+#define MAX_FILE_SIZE (24 * 1024)
+#define BAK_PATH      APP_DIR "/shortcuts.bak"
 
 /* Modifier bits. They line up with the HID profile: (mods << 8) | keycode. */
 #define MOD_CTRL  0x01
@@ -58,24 +66,38 @@
 #define KEY_UP    0x52
 
 #define KEY_TAP_MS         40
+#define TYPE_MS            20 /* press and gap time per typed character */
+#define MAX_WAIT_MS        5000
 #define STEP_GAP_MS        60
 #define MOUSE_PERIOD_MS    30
 #define LIST_VISIBLE_ROWS  5
+#define LIST_EXTRA_ROWS    3 /* "New shortcut", "USB connection", "Keyboard" */
 #define GRID_PAGES         3
 
 /* ------------------------------------------------------------------------- */
 /* Data model                                                                */
 /* ------------------------------------------------------------------------- */
 
+typedef enum {
+    StepKey,
+    StepText,
+    StepWait,
+} StepType;
+
 typedef struct {
+    uint8_t type;
     uint8_t mods;
-    uint16_t key; /* 0 = modifier only, CONSUMER_FLAG | code = media key */
+    /* StepKey: 0 = modifier only, CONSUMER_FLAG | code = media key.
+     * StepText: offset into the shortcut's text. StepWait: milliseconds. */
+    uint16_t key;
 } Step;
 
 typedef struct {
     char name[NAME_LEN];
     uint8_t step_count;
     Step steps[MAX_STEPS];
+    uint8_t text_used;
+    char text[TEXT_POOL]; /* NUL separated strings */
 } Shortcut;
 
 typedef struct {
@@ -312,9 +334,28 @@ static void shortcut_to_text(const Shortcut* sc, bool pretty, char* out, size_t 
     char tmp[40];
     out[0] = 0;
     for(uint8_t i = 0; i < sc->step_count; i++) {
+        const Step* s = &sc->steps[i];
         if(i) str_append(out, cap, " ");
-        step_to_text(&sc->steps[i], pretty, tmp, sizeof(tmp));
-        str_append(out, cap, tmp);
+        if(s->type == StepText) {
+            str_append(out, cap, "\"");
+            for(const char* p = sc->text + s->key; *p; p++) {
+                char ch[3] = {0, 0, 0};
+                if(*p == '"') {
+                    ch[0] = '\\';
+                    ch[1] = '"';
+                } else {
+                    ch[0] = *p;
+                }
+                str_append(out, cap, ch);
+            }
+            str_append(out, cap, "\"");
+        } else if(s->type == StepWait) {
+            snprintf(tmp, sizeof(tmp), "WAIT:%u", (unsigned)s->key);
+            str_append(out, cap, tmp);
+        } else {
+            step_to_text(s, pretty, tmp, sizeof(tmp));
+            str_append(out, cap, tmp);
+        }
     }
 }
 
@@ -342,9 +383,63 @@ static bool parse_step(const char* token, Step* out) {
     }
     if(mods == 0 && key == 0) return false;
     if(key & CONSUMER_FLAG) mods = 0;
+    out->type = StepKey;
     out->mods = mods;
     out->key = key;
     return true;
+}
+
+/* All the steps of one line. Fails as a whole, so a command is never half run. */
+static bool parse_steps(const char* p, Shortcut* sc) {
+    while(*p) {
+        if(*p == ' ' || *p == '\t') {
+            p++;
+            continue;
+        }
+        if(sc->step_count >= MAX_STEPS) return false;
+        Step s;
+        memset(&s, 0, sizeof(s));
+
+        if(*p == '"') {
+            p++;
+            s.type = StepText;
+            s.key = sc->text_used;
+            size_t n = sc->text_used;
+            while(*p && *p != '"') {
+                if(p[0] == '\\' && p[1] == '"') p++; /* \" is a quote inside the text */
+                if(*p < 0x20 || *p > 0x7E) return false; /* plain ASCII only */
+                if(n >= TEXT_POOL - 1) return false;
+                sc->text[n++] = *p++;
+            }
+            if(*p != '"' || n == sc->text_used) return false;
+            p++;
+            sc->text[n++] = 0;
+            sc->text_used = (uint8_t)n;
+        } else {
+            char tok[48];
+            size_t n = 0;
+            while(*p && *p != ' ' && *p != '\t') {
+                if(n >= sizeof(tok) - 1) return false;
+                tok[n++] = *p++;
+            }
+            tok[n] = 0;
+            if(n > 5 && up_char(tok[0]) == 'W' && up_char(tok[1]) == 'A' &&
+               up_char(tok[2]) == 'I' && up_char(tok[3]) == 'T' && tok[4] == ':') {
+                uint32_t ms = 0;
+                for(size_t i = 5; i < n; i++) {
+                    if(tok[i] < '0' || tok[i] > '9') return false;
+                    ms = ms * 10 + (uint32_t)(tok[i] - '0');
+                    if(ms > MAX_WAIT_MS) ms = MAX_WAIT_MS;
+                }
+                s.type = StepWait;
+                s.key = (uint16_t)ms;
+            } else if(!parse_step(tok, &s)) {
+                return false;
+            }
+        }
+        sc->steps[sc->step_count++] = s;
+    }
+    return sc->step_count > 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -390,6 +485,8 @@ typedef struct {
     uint8_t count;
     Step back_step;
     uint8_t mouse_speed;
+    bool layout_us; /* the computer's keyboard layout, used for typed text */
+    uint8_t bad_lines; /* shortcut lines that could not be read */
 
     Mode mode;
     uint8_t sel;
@@ -407,7 +504,7 @@ typedef struct {
     uint8_t col;
     uint8_t menu_sel;
 
-    /* Live keyboard: recent characters typed, shown at the top. */
+    /* live keyboard: the most recent characters sent, shown at the top */
     char typed[32];
 
     char flash[40];
@@ -425,9 +522,9 @@ static void flash_msg(App* app, const char* msg, uint32_t ms) {
 /* ------------------------------------------------------------------------- */
 
 #define CFG_HEADER                                                                  \
-    "# USB Shortcuts - one shortcut per line:   Name|STEP STEP ...\n"                \
-    "# A STEP is MODS+KEY, e.g. CTRL+SHIFT+ESC. Several steps (space separated)\n" \
-    "# run one after another.\n"                                                    \
+    "# BT Shortcuts - one shortcut per line:   Name|STEP STEP ...\n"                \
+    "# A STEP is MODS+KEY (e.g. CTRL+SHIFT+ESC), \"text to type\" or WAIT:500\n"    \
+    "# (milliseconds). Steps are space separated and run one after another.\n"      \
     "# MODS : CTRL SHIFT ALT GUI   (GUI = Windows key / Cmd)\n"                    \
     "# KEYS : A-Z 0-9 F1-F12 ENTER ESC TAB SPACE BKSP DEL INS HOME END PGUP PGDN\n" \
     "#        UP DOWN LEFT RIGHT PRTSC CAPS MENU - = [ ] \\ ; ' ` , . /\n"           \
@@ -435,13 +532,25 @@ static void flash_msg(App* app, const char* msg, uint32_t ms) {
     "# A lone modifier (e.g. GUI) just taps that key.\n"                            \
     "# @back = what the Back button sends (default ESC; try ACBACK on Android)\n"   \
     "# @mouse_speed = 1 (slow) .. 10 (fast)\n"                                      \
+    "# @layout = the computer's keyboard layout, UK or US (for typed text)\n"       \
     "# The app rewrites this file when you save from the editor (comments are\n"    \
     "# replaced by this header).\n"
 
 static const char default_cfg[] = CFG_HEADER
     "@back=ESC\n"
     "@mouse_speed=5\n"
+    "@layout=UK\n"
     "\n"
+    "YT Play/Pause|K\n"
+    "YT Forward 10s|L\n"
+    "YT Back 10s|J\n"
+    "YT Next Video|SHIFT+N\n"
+    "YT Fullscreen|F\n"
+    "Open Chrome|GUI+R WAIT:600 \"chrome\" ENTER\n"
+    "Open YouTube|GUI+R WAIT:600 \"https://youtube.com\" ENTER\n"
+    "Open Spotify|GUI+R WAIT:600 \"spotify:\" ENTER\n"
+    "Open Notepad|GUI+R WAIT:600 \"notepad\" ENTER\n"
+    "Open Calculator|GUI+R WAIT:600 \"calc\" ENTER\n"
     "Task Manager|CTRL+SHIFT+ESC\n"
     "Alt+Tab|ALT+TAB\n"
     "Cmd+Tab (Mac/iPad)|GUI+TAB\n"
@@ -466,6 +575,7 @@ static const char default_cfg[] = CFG_HEADER
 
 static void parse_config(App* app, char* text) {
     app->count = 0;
+    app->bad_lines = 0;
     char* line = text;
     while(line && *line) {
         char* nl = strchr(line, '\n');
@@ -483,6 +593,8 @@ static void parse_config(App* app, char* text) {
                 if(str_ieq(key, "back")) {
                     Step s;
                     if(parse_step(val, &s)) app->back_step = s;
+                } else if(str_ieq(key, "layout")) {
+                    app->layout_us = str_ieq(val, "US");
                 } else if(str_ieq(key, "mouse_speed")) {
                     int n = 0;
                     for(const char* p = val; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
@@ -501,17 +613,13 @@ static void parse_config(App* app, char* text) {
                 memset(&sc, 0, sizeof(sc));
                 str_copy(sc.name, sizeof(sc.name), name);
 
-                char* tok = steps;
-                while(tok && *tok && sc.step_count < MAX_STEPS) {
-                    char* sp = strchr(tok, ' ');
-                    if(sp) *sp = 0;
-                    if(*tok) {
-                        Step s;
-                        if(parse_step(tok, &s)) sc.steps[sc.step_count++] = s;
-                    }
-                    tok = sp ? sp + 1 : NULL;
+                if(sc.name[0] && parse_steps(steps, &sc)) {
+                    app->list[app->count++] = sc;
+                } else {
+                    app->bad_lines++;
                 }
-                if(sc.name[0] && sc.step_count > 0) app->list[app->count++] = sc;
+            } else {
+                app->bad_lines++;
             }
         }
         line = nl ? nl + 1 : NULL;
@@ -523,21 +631,36 @@ static bool save_config(App* app) {
     File* file = storage_file_alloc(storage);
     bool ok = false;
 
+    /* Saving drops lines that could not be read, so keep a copy of the original. */
+    if(app->bad_lines) {
+        storage_common_remove(storage, BAK_PATH);
+        storage_common_copy(storage, CFG_PATH, BAK_PATH);
+        app->bad_lines = 0;
+    }
+
     if(storage_file_open(file, CFG_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
-        char line[160];
-        char steps[120];
+        char* line = malloc(LINE_LEN);
         char back[40];
 
         storage_file_write(file, CFG_HEADER, (uint16_t)strlen(CFG_HEADER));
         step_to_text(&app->back_step, false, back, sizeof(back));
-        snprintf(line, sizeof(line), "@back=%s\n@mouse_speed=%u\n\n", back, app->mouse_speed);
+        snprintf(
+            line,
+            LINE_LEN,
+            "@back=%s\n@mouse_speed=%u\n@layout=%s\n\n",
+            back,
+            app->mouse_speed,
+            app->layout_us ? "US" : "UK");
         storage_file_write(file, line, (uint16_t)strlen(line));
 
         for(uint8_t i = 0; i < app->count; i++) {
-            shortcut_to_text(&app->list[i], false, steps, sizeof(steps));
-            snprintf(line, sizeof(line), "%s|%s\n", app->list[i].name, steps);
+            snprintf(line, LINE_LEN, "%s|", app->list[i].name);
+            size_t used = strlen(line);
+            shortcut_to_text(&app->list[i], false, line + used, LINE_LEN - used - 1);
+            str_append(line, LINE_LEN, "\n");
             storage_file_write(file, line, (uint16_t)strlen(line));
         }
+        free(line);
         ok = true;
     }
     storage_file_close(file);
@@ -550,6 +673,7 @@ static void load_config(App* app) {
     app->back_step.mods = 0;
     app->back_step.key = KEY_ESC;
     app->mouse_speed = 5;
+    app->layout_us = false;
     app->count = 0;
 
     Storage* storage = furi_record_open(RECORD_STORAGE);
@@ -619,17 +743,84 @@ static void send_back(App* app) {
     send_step(app, &app->back_step);
 }
 
+/* HID usage (with modifiers) that produces a printable ASCII character. */
+static uint16_t char_to_hid(char c, bool layout_us) {
+    const uint16_t shift = MOD_SHIFT << 8;
+    if(c >= 'a' && c <= 'z') return (uint16_t)(0x04 + (c - 'a'));
+    if(c >= 'A' && c <= 'Z') return (uint16_t)(shift | (0x04 + (c - 'A')));
+    if(c >= '1' && c <= '9') return (uint16_t)(0x1E + (c - '1'));
+    if(c == '0') return 0x27;
+    if(c == ' ') return 0x2C;
+
+    if(!layout_us) { /* the keys that differ on a UK keyboard */
+        switch(c) {
+        case '"':
+            return shift | 0x1F;
+        case '@':
+            return shift | 0x34;
+        case '#':
+            return 0x32;
+        case '~':
+            return shift | 0x32;
+        case '\\':
+            return 0x64;
+        case '|':
+            return shift | 0x64;
+        }
+    }
+
+    static const char plain[] = "-=[]\\;'`,./";
+    static const char shifted[] = "_+{}|:\"~<>?";
+    static const uint8_t codes[] = {
+        0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38};
+    static const char digit_symbols[] = "!@#$%^&*()";
+
+    const char* p = strchr(plain, c);
+    if(p) return codes[p - plain];
+    p = strchr(shifted, c);
+    if(p) return (uint16_t)(shift | codes[p - shifted]);
+    p = strchr(digit_symbols, c);
+    if(p) return (uint16_t)(shift | (0x1E + (p - digit_symbols)));
+    return 0;
+}
+
+static void type_text(App* app, const char* text) {
+    if(!app->usb_configured || !app->connected) return;
+    for(; *text && app->connected; text++) {
+        uint16_t value = char_to_hid(*text, app->layout_us);
+        if(!value) continue;
+        furi_hal_hid_kb_press(value);
+        furi_delay_ms(TYPE_MS);
+        furi_hal_hid_kb_release_all();
+        furi_delay_ms(TYPE_MS);
+    }
+}
+
+/* Called with the mutex held. It is released while running so the screen can redraw. */
 static void run_shortcut(App* app, const Shortcut* sc) {
-    for(uint8_t i = 0; i < sc->step_count; i++) {
-        send_step(app, &sc->steps[i]);
+    if(!app->connected) {
+        flash_msg(app, "Not connected yet", 1500);
+        return;
+    }
+    furi_mutex_release(app->mutex);
+    for(uint8_t i = 0; i < sc->step_count && app->connected; i++) {
+        const Step* s = &sc->steps[i];
+        if(s->type == StepText) {
+            type_text(app, sc->text + s->key);
+        } else if(s->type == StepWait) {
+            furi_delay_ms(s->key);
+        } else {
+            send_step(app, s);
+        }
         if(i + 1 < sc->step_count) furi_delay_ms(STEP_GAP_MS);
     }
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
     if(app->connected) {
         char msg[40];
         snprintf(msg, sizeof(msg), "> %s", sc->name);
         flash_msg(app, msg, 600);
     } else {
-        flash_msg(app, "Not connected yet", 1500);
+        flash_msg(app, "Connection lost", 1500);
     }
 }
 
@@ -920,10 +1111,11 @@ static void keyboard_open(App* app) {
 
 static void keyboard_send(App* app, const Cell* cell, uint8_t extra_mods) {
     if(!app->connected) {
-        flash_msg(app, "USB not connected", 1500);
+        flash_msg(app, "Not connected yet", 1500);
         return;
     }
     Step s;
+    s.type = StepKey;
     s.key = cell->code;
     s.mods = (cell->code & CONSUMER_FLAG) ? 0 : (uint8_t)(app->pending_mods | extra_mods);
     send_step(app, &s);
@@ -966,6 +1158,7 @@ static void editor_add_step(App* app, uint16_t key) {
         return;
     }
     Step* s = &app->edit.steps[app->edit.step_count++];
+    s->type = StepKey;
     s->key = key;
     s->mods = (key & CONSUMER_FLAG) ? 0 : app->pending_mods;
     app->pending_mods = 0;
@@ -1050,6 +1243,7 @@ static bool editor_save(App* app) {
     if(app->pending_mods && app->edit.step_count < MAX_STEPS) {
         /* leftover modifiers with no key -> a modifier-only tap (e.g. the Windows key) */
         Step* s = &app->edit.steps[app->edit.step_count++];
+        s->type = StepKey;
         s->mods = app->pending_mods;
         s->key = 0;
         app->pending_mods = 0;
@@ -1133,7 +1327,7 @@ static uint16_t arrow_code(InputKey key) {
 }
 
 static void list_input(App* app, const InputEvent* e) {
-    uint8_t total = (uint8_t)(app->count + 3); /* shortcuts + New + USB status + Keyboard */
+    uint8_t total = (uint8_t)(app->count + LIST_EXTRA_ROWS);
 
     if(e->key == InputKeyUp && is_nav_event(e)) {
         app->sel = app->sel ? (uint8_t)(app->sel - 1) : (uint8_t)(total - 1);
@@ -1260,6 +1454,8 @@ static void keys_input(App* app, const InputEvent* e) {
             app->pending_mods = 0;
         } else if(app->edit.step_count) {
             app->edit.step_count--;
+            const Step* gone = &app->edit.steps[app->edit.step_count];
+            if(gone->type == StepText) app->edit.text_used = (uint8_t)gone->key;
         } else {
             flash_msg(app, "Hold Back for menu", 1200);
         }
@@ -1274,8 +1470,8 @@ static void type_input(App* app, const InputEvent* e) {
 
     if(e->key == InputKeyBack) {
         if(e->type == InputTypeShort) {
-            Step backspace = {.mods = app->pending_mods, .key = KEY_BKSP};
-            send_step(app, &backspace);
+            Step bksp = {.mods = app->pending_mods, .key = KEY_BKSP};
+            send_step(app, &bksp);
             if(!app->pending_mods) typed_erase(app);
             app->pending_mods = 0;
         } else if(e->type == InputTypeLong) {
@@ -1287,8 +1483,9 @@ static void type_input(App* app, const InputEvent* e) {
             if(e->type == InputTypeShort) editor_press_cell(app);
         } else if(cell->kind == CellMod) {
             if(e->type == InputTypeShort) {
-                editor_press_cell(app);
+                editor_press_cell(app); /* arm / disarm */
             } else if(e->type == InputTypeLong) {
+                /* tap the modifier on its own, e.g. the Windows / Cmd key */
                 Step tap = {.mods = (uint8_t)(app->pending_mods | cell->code), .key = 0};
                 send_step(app, &tap);
                 app->pending_mods = 0;
@@ -1299,7 +1496,7 @@ static void type_input(App* app, const InputEvent* e) {
             keyboard_send(app, cell, MOD_SHIFT);
         }
     } else {
-        keys_input(app, e);
+        keys_input(app, e); /* D-pad moves the cursor */
     }
 }
 
@@ -1449,7 +1646,7 @@ static void draw_list(App* app, Canvas* canvas) {
     }
     canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    uint8_t total = (uint8_t)(app->count + 3);
+    uint8_t total = (uint8_t)(app->count + LIST_EXTRA_ROWS);
     uint8_t first = 0;
     if(total > LIST_VISIBLE_ROWS) {
         int f = (int)app->sel - 2;
@@ -1563,6 +1760,7 @@ static void draw_grid(App* app, Canvas* canvas) {
             } else if(active) {
                 canvas_draw_frame(canvas, x, y, w, GRID_ROW_H);
             }
+            /* The live keyboard shows lower case / shifted symbols like a real one. */
             const char* label = cell->label;
             char one[2] = {0, 0};
             if(app->mode == ModeType && cell->kind == CellKey && label[1] == 0) {
@@ -1578,7 +1776,7 @@ static void draw_grid(App* app, Canvas* canvas) {
 }
 
 static void draw_keys(App* app, Canvas* canvas) {
-    char text[64];
+    char text[200];
     canvas_set_font(canvas, FontSecondary);
     if(app->mode == ModeName) {
         snprintf(text, sizeof(text), "Name: %s_", app->edit.name);
@@ -1609,14 +1807,14 @@ static void draw_type(App* app, Canvas* canvas) {
     } else if(app->typed[0]) {
         snprintf(text, sizeof(text), "%s_", app->typed);
     } else {
-        snprintf(text, sizeof(text), "Hold Back = list");
+        snprintf(text, sizeof(text), "Hold Back = exit");
     }
     canvas_draw_str(canvas, 10, 8, tail_that_fits(canvas, text, 117));
     draw_grid(app, canvas);
 }
 
 static void draw_finish(App* app, Canvas* canvas) {
-    char text[64];
+    char text[200];
     canvas_set_font(canvas, FontSecondary);
     editor_preview(app, text, sizeof(text));
     canvas_draw_str(canvas, 1, 8, text[0] ? tail_that_fits(canvas, text, 126) : "(empty)");
@@ -1711,7 +1909,6 @@ static void usb_status_cb(bool connected, void* ctx) {
 
 int32_t usb_shortcuts_app(void* p) {
     UNUSED(p);
-
     App* app = malloc(sizeof(App));
     memset(app, 0, sizeof(App));
     app->running = true;
@@ -1719,10 +1916,8 @@ int32_t usb_shortcuts_app(void* p) {
     app->edit_index = -1;
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     app->queue = furi_message_queue_alloc(16, sizeof(InputEvent));
-
     load_config(app);
-
-    /* Switch the Flipper USB interface to HID and remember the previous mode. */
+    if(app->bad_lines) flash_msg(app, "Check shortcuts.txt", 3000);
     app->usb_mode_prev = furi_hal_usb_get_config();
     furi_hal_usb_unlock();
     if(!furi_hal_usb_set_config(&usb_hid, NULL)) {
@@ -1735,41 +1930,32 @@ int32_t usb_shortcuts_app(void* p) {
     app->usb_configured = true;
     furi_hal_hid_set_state_callback(usb_status_cb, app);
     app->connected = furi_hal_hid_is_connected();
-
     app->view_port = view_port_alloc();
     view_port_draw_callback_set(app->view_port, draw_cb, app);
     view_port_input_callback_set(app->view_port, input_cb, app);
     app->gui = furi_record_open(RECORD_GUI);
     gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
-
     InputEvent event;
     while(app->running) {
         bool mouse_moving = (app->mode == ModeMouse) && (app->held & HELD_DIRS);
         FuriStatus status = furi_message_queue_get(app->queue, &event, mouse_moving ? 10 : 100);
-
         furi_mutex_acquire(app->mutex, FuriWaitForever);
         if(status == FuriStatusOk) handle_event(app, &event);
         mouse_tick(app);
         if(app->flash_until && furi_get_tick() >= app->flash_until) app->flash_until = 0;
         furi_mutex_release(app->mutex);
-
         view_port_update(app->view_port);
     }
-
-    /* Shutdown: release HID state and restore the USB mode that was active before launch. */
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     hid_release_all(app);
     furi_mutex_release(app->mutex);
-
     furi_hal_hid_set_state_callback(NULL, NULL);
     if(app->usb_configured && app->usb_mode_prev) {
         furi_hal_usb_set_config(app->usb_mode_prev, NULL);
     }
-
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);
     furi_record_close(RECORD_GUI);
-
     furi_message_queue_free(app->queue);
     furi_mutex_free(app->mutex);
     free(app);
